@@ -43,7 +43,7 @@ That file is installed along with HamClock.
 The launcher, `HamClock.exe --launcher`, in the Start menu as HamClock Launcher, is modeled on the
 [browser version's launcher](../wasm/docs/user-guide.qmd). It has the screen size, the backend, starting at sign-in and
 keeping HamClock running, Start and Stop buttons, the status with the addresses HamClock uses (and the one other devices on
-the network can use), and HamClock's log as it runs, which can be saved. Its HamClock menu opens HamClock's own pages for
+the network can use), and HamClock's log as it runs, which can be saved. Its HamClock menu opens HamClock in your usual browser, opens HamClock's own pages for
 uploading an ADIF log or POTA hunted parks and for antennas, copies the RESTful API's address, keeps the screen on while
 HamClock runs, and opens the folder with HamClock's settings and logs. `--settings`, from before there was a launcher, opens
 it too. While the launcher is open, HamClock stopping or its window closing leaves the launcher open, so HamClock can be

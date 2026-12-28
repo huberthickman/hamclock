@@ -6,16 +6,12 @@
 #define IDC_AUTOSTART   1003
 #define IDC_KEEP        1004
 #define IDC_MSG         1006
-#define IDC_SIZE0       1010            // the sizes, in order, must follow each other
-#define IDC_SIZE1       1011
-#define IDC_SIZE2       1012
-#define IDC_SIZE3       1013
+#define IDC_SCREEN        1010
 #define IDC_BACKEND     1020
 #define IDC_CUSTOM      1023
 #define IDC_START       1030
 #define IDC_STOP        1031
 #define IDC_SHOW        1032
-#define IDC_BROWSER     1033
 #define IDC_CLEAR       1034
 #define IDC_STATUS      1040
 #define IDC_OUTGROUP    1041
@@ -34,3 +30,4 @@
 #define IDM_GUIDE       2017
 #define IDM_README      2018
 #define IDM_ABOUT       2019
+#define IDM_BROWSER     2020

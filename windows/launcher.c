@@ -845,15 +845,13 @@ static void updateControls (void)
     if (!launcher_w)
         return;
     BOOL idle = job == NULL;
-    for (int i = 0; i < N_SIZES; i++)
-        EnableWindow (GetDlgItem (launcher_w, IDC_SIZE0+i), idle);
+    EnableWindow (GetDlgItem (launcher_w, IDC_SCREEN), idle);
     EnableWindow (GetDlgItem (launcher_w, IDC_BACKEND), idle);
     EnableWindow (GetDlgItem (launcher_w, IDC_CUSTOM),
                                         idle && SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_GETCURSEL, 0, 0) == BE_OTHER);
     EnableWindow (GetDlgItem (launcher_w, IDC_START), idle);
     EnableWindow (GetDlgItem (launcher_w, IDC_STOP), !idle);
     EnableWindow (GetDlgItem (launcher_w, IDC_SHOW), engine_ready);
-    EnableWindow (GetDlgItem (launcher_w, IDC_BROWSER), engine_ready);
     showStatus();
 
     // don't leave the keyboard on a button that just went grey
@@ -864,8 +862,12 @@ static void updateControls (void)
 
 static void fillLauncher (void)
 {
-    for (int i = 0; i < N_SIZES; i++)
-        CheckDlgButton (launcher_w, IDC_SIZE0+i, wcscmp (cfg_size, sizes[i].size) ? BST_UNCHECKED : BST_CHECKED);
+    SendDlgItemMessageW (launcher_w, IDC_SCREEN, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < N_SIZES; i++) {
+        SendDlgItemMessageW (launcher_w, IDC_SCREEN, CB_ADDSTRING, 0, (LPARAM) sizes[i].label);
+        if (!wcscmp (cfg_size, sizes[i].size))
+            SendDlgItemMessageW (launcher_w, IDC_SCREEN, CB_SETCURSEL, i, 0);
+    }
     wchar_t name[160];
     SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_RESETCONTENT, 0, 0);
     swprintf (name, 160, L"Open HamClock Backend (%ls)", backends[0]);
@@ -891,9 +893,9 @@ static BOOL readLauncher (BOOL validate)
 {
     if (!launcher_w)
         return (FALSE);
-    for (int i = 0; i < N_SIZES; i++)
-        if (IsDlgButtonChecked (launcher_w, IDC_SIZE0+i) == BST_CHECKED)
-            wcscpy (cfg_size, sizes[i].size);
+    LRESULT size = SendDlgItemMessageW (launcher_w, IDC_SCREEN, CB_GETCURSEL, 0, 0);
+    if (size >= 0 && size < N_SIZES)
+        wcscpy (cfg_size, sizes[size].size);
     wchar_t be[128];
     GetDlgItemTextW (launcher_w, IDC_CUSTOM, be, 128);
     StrTrimW (be, L" \t");
@@ -1105,7 +1107,7 @@ static void launcherCommand (int id, int code)
     case IDC_SHOW:
         want_view = TRUE;                               // check() will do it
         break;
-    case IDC_BROWSER:
+    case IDM_BROWSER:
         openPage (L"live.html", live_port);
         break;
     case IDC_CLEAR:
@@ -1233,7 +1235,7 @@ static INT_PTR CALLBACK launcherProc (HWND w, UINT msg, WPARAM wp, LPARAM lp)
     case WM_INITMENUPOPUP: {
         HMENU m = (HMENU) wp;
         UINT on = MF_BYCOMMAND | (engine_ready ? MF_ENABLED : MF_GRAYED);
-        static const UINT running_only[] = { IDM_ADIF, IDM_PARKS, IDM_ANTENNAS, IDM_COPYREST, IDM_COPYLAN };
+        static const UINT running_only[] = { IDM_BROWSER, IDM_ADIF, IDM_PARKS, IDM_ANTENNAS, IDM_COPYREST, IDM_COPYLAN };
         for (int i = 0; i < (int)(sizeof(running_only)/sizeof(running_only[0])); i++)
             EnableMenuItem (m, running_only[i], on);
         CheckMenuItem (m, IDM_AWAKE, MF_BYCOMMAND | (cfg_awake ? MF_CHECKED : MF_UNCHECKED));
