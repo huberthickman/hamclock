@@ -254,6 +254,19 @@ def test(backend, version):
     run(EXE, '--quit')
     assert first.wait(20) == 0 and not live(8081)
 
+    print('the launcher opens without starting HamClock, and --quit closes it')
+    user32 = ctypes.WinDLL('user32')
+    user32.FindWindowW.restype = ctypes.c_void_p
+    user32.FindWindowW.argtypes = ctypes.c_wchar_p, ctypes.c_wchar_p
+    first = start(EXE, '--launcher')
+    wait_for('the launcher', lambda: user32.FindWindowW('#32770', 'HamClock Launcher'), 30)
+    time.sleep(2)
+    assert first.poll() is None and not live(8081), 'the launcher started HamClock by itself'
+    run(EXE, '--launcher')                                  # just brings the first one's to the front
+    assert first.poll() is None
+    run(EXE, '--quit')
+    assert first.wait(20) == 0 and not user32.FindWindowW('#32770', 'HamClock Launcher')
+
     print('install over a running copy')
     first = start(EXE)
     wait_for('Live Web', lambda: live(8081))

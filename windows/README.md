@@ -36,14 +36,20 @@ That file is installed along with HamClock.
   counting up by 10
 - opens `live.html` in Edge, or Chrome, as an app window with no tabs or address bar. If neither is
   there it uses the usual browser
-- adds an icon in the notification area with Open, Settings and Quit
-- stops HamClock when its window is closed, unless Settings says to keep it running
+- adds an icon in the notification area with Open, Launcher and Quit
+- stops HamClock when its window is closed, unless the launcher is open or set to keep it running
 - makes sure HamClock is never left running on its own, even if `HamClock.exe` itself is stopped.
 
-Settings, also in the Start menu as HamClock Settings, has the screen size, the backend, starting at sign-in, and the address other devices on the
-network can use to show the same HamClock.
+The launcher, `HamClock.exe --launcher`, in the Start menu as HamClock Launcher, is modeled on the
+[browser version's launcher](../wasm/docs/user-guide.qmd). It has the screen size, the backend, starting at sign-in and
+keeping HamClock running, Start and Stop buttons, the status with the addresses HamClock uses (and the one other devices on
+the network can use), and HamClock's log as it runs, which can be saved. Its HamClock menu opens HamClock's own pages for
+uploading an ADIF log or POTA hunted parks and for antennas, copies the RESTful API's address, keeps the screen on while
+HamClock runs, and opens the folder with HamClock's settings and logs. `--settings`, from before there was a launcher, opens
+it too. While the launcher is open, HamClock stopping or its window closing leaves the launcher open, so HamClock can be
+started again.
 
-F11 shows it full screen. HamClock is scaled to fit its window; the best match for the screen in Settings looks sharpest.
+F11 shows it full screen. HamClock is scaled to fit its window; the best match for the screen in the launcher looks sharpest.
 
 HamClock can't update itself here (it is built with `NO_UPGRADE`). Running a newer installer updates
 it and keeps the settings.
@@ -121,7 +127,7 @@ isn't signed: the Store signs it, and Windows installs it only from the Store.
 To try a package on your own PC, turn on Developer Mode (Settings > System > For developers), then in PowerShell:
 
 ```powershell
-windows\install_msix_test.ps1 -Msix HamClock-4.35.100.0.msix     # HamClock and HamClock Settings are in the Start menu
+windows\install_msix_test.ps1 -Msix HamClock-4.35.100.0.msix     # HamClock and HamClock Launcher are in the Start menu
 windows\install_msix_test.ps1 -Remove                             # remove it and its settings
 ```
 
@@ -130,8 +136,8 @@ windows\install_msix_test.ps1 -Remove                             # remove it an
 In the package:
 
 - Windows keeps HamClock's settings in a folder of the package's own, and removes them with it.
-- Start at sign-in is turned on in Windows Settings > Apps > Startup. HamClock's Settings says so.
-- The Start menu has HamClock and HamClock Settings. There is no desktop icon.
+- Start at sign-in is turned on in Windows Settings > Apps > Startup. HamClock's launcher says so.
+- The Start menu has HamClock and HamClock Launcher. There is no desktop icon.
 - HamClock.exe runs the chosen size as it is, `hamclock-web-<size>.exe`, as the package's folder is
   read-only. Windows Firewall asks about each size the first time it is used.
 

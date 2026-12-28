@@ -106,7 +106,7 @@ echo "== HamClock.exe"
     windres -I build launcher.rc -O coff -o build/launcher_res.o
     gcc -municode -mwindows -static -s -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 \
         -o $APP/HamClock.exe launcher.c build/launcher_res.o \
-        -lws2_32 -lshell32 -lole32 -luuid -lshlwapi -lcomctl32 -ladvapi32 -lgdi32
+        -lws2_32 -lshell32 -lole32 -luuid -lshlwapi -lcomctl32 -ladvapi32 -lgdi32 -lcomdlg32
 )
 
 # what HamClock needs to run: the Unix library, and sh to run curl, which comes with Windows

@@ -29,16 +29,17 @@
                           BackgroundColor="transparent"
                           Square150x150Logo="Square150x150Logo.png" Square44x44Logo="Square44x44Logo.png" />
       <Extensions>
-        <!-- off until the user turns it on in Windows Settings > Apps > Startup; HamClock's Settings says so -->
+        <!-- off until the user turns it on in Windows Settings > Apps > Startup; HamClock's launcher says so -->
         <desktop:Extension Category="windows.startupTask">
           <desktop:StartupTask TaskId="HamClock" Enabled="false" DisplayName="@DISPLAY_NAME@" />
         </desktop:Extension>
       </Extensions>
     </Application>
-    <!-- as the installer's Start menu shortcut "HamClock Settings" -->
-    <Application Id="Settings" Executable="HamClock.exe" uap10:Parameters="--settings"
+    <!-- as the installer's Start menu shortcut "HamClock Launcher". The Id stays Settings, from before there was a
+         launcher, so a pinned tile keeps working after an update -->
+    <Application Id="Settings" Executable="HamClock.exe" uap10:Parameters="--launcher"
                  uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
-      <uap:VisualElements DisplayName="@DISPLAY_NAME@ Settings" Description="Screen size, data server and more"
+      <uap:VisualElements DisplayName="@DISPLAY_NAME@ Launcher" Description="Screen size, data server, start and stop, and more"
                           BackgroundColor="transparent"
                           Square150x150Logo="Square150x150Logo.png" Square44x44Logo="Square44x44Logo.png" />
     </Application>

@@ -5,8 +5,13 @@
  * hamclock-web.exe so Windows Firewall asks about it just once, not for each size. its window is
  * live.html shown by Edge or Chrome as an app, ie, without tabs or an address bar, else in the usual browser.
  *
+ * the launcher window chooses the size and the backend, starts and stops HamClock, shows what it writes in its
+ * log, and opens HamClock's own pages for uploading a log or hunted parks. while it is open, HamClock stopping or
+ * its window closing leaves the launcher open; without it, HamClock.exe works as before.
+ *
  *   HamClock.exe              start, or show the window if already running
- *   HamClock.exe --settings   same but open Settings
+ *   HamClock.exe --launcher   open the launcher without starting HamClock, or bring it to the front
+ *   HamClock.exe --settings   the same, for shortcuts from before there was a launcher
  *   HamClock.exe --quit       stop the one that is running, if any, and wait for it (used by the installer)
  */
 
@@ -18,7 +23,10 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 #include "resource.h"
 
@@ -32,6 +40,12 @@
 #define DEF_SIZE    L"1600x960"
 #define START_TO    60000               // give up if engine is not ready after this long, ms
 #define VIEW_MIN    3000                // window that ends sooner than this was not closed by the user, ms
+#define OUT_MAX     1000000             // most characters kept in the launcher's output
+#define TAIL_BACK   65536               // how much of the log to show when the launcher opens on a running HamClock
+#define REPO        L"https://github.com/openhamclock/hamclock"
+#define GUIDE_URL   REPO L"/releases/latest/download/HamClockUserGuide.pdf"
+#define README_URL  REPO L"/blob/main/windows/README.md"
+#define BE_OTHER    2                   // place of "Another server" in the launcher's list, after backends[]
 
 static const struct { const wchar_t *size, *label; } sizes[] = {
     {L"800x480",   L"800 x 480"},
@@ -43,17 +57,17 @@ static const struct { const wchar_t *size, *label; } sizes[] = {
 static const wchar_t *backends[] = { DEF_BACKEND, L"hamclock.com:80" };
 
 // how another copy of us asks the one already running to do something
-enum { ASK_OPEN, ASK_SETTINGS, ASK_QUIT, N_ASK };
+enum { ASK_OPEN, ASK_LAUNCHER, ASK_QUIT, N_ASK };
 static const wchar_t *ask_names[N_ASK] = { L"HamClock.Open", L"HamClock.Settings", L"HamClock.Quit" };
 static HANDLE asks[N_ASK];
 
 static HINSTANCE inst;
-static HWND main_w, start_w, settings_w;
+static HWND main_w, start_w, launcher_w;
 static UINT taskbar_msg;                // Explorer sends this when it restarts
 static wchar_t prog_dir[MAX_PATH], data_dir[MAX_PATH], ini[MAX_PATH];
 static BOOL packaged;                   // installed from the Microsoft Store package: its folder is read-only
-static wchar_t cfg_size[32], cfg_backend[128];
-static BOOL cfg_keep;
+static wchar_t cfg_size[32], cfg_backend[128], cfg_custom[128];
+static BOOL cfg_keep, cfg_awake;
 static HANDLE job;                      // holds the engine and anything it starts, NULL when not running
 static HANDLE engine;                   // the engine itself but only if it could not be put in job
 static ULONGLONG engine_t0;             // when started
@@ -64,7 +78,23 @@ static DWORD view_pid;
 static ULONGLONG view_t0;
 static BOOL told_keep;
 static BOOL want_view;                  // open the window as soon as we can
-static BOOL view_closed;                // user closed the window while Settings was open
+static BOOL awake_on;                   // keeping the screen on now
+static wchar_t stop_msg[200];           // why it is not running, for the launcher's status line
+static int last_state = -1;             // 0 stopped, 1 starting, 2 running, as last shown
+
+// following HamClock's log for the launcher's output
+static BOOL tail_active;                // set up, by tailFresh() or tailAttach()
+static BOOL tail_known;                 // the log being followed is known by these:
+static DWORD tail_vol, tail_hi, tail_lo;
+static LONGLONG tail_off;               // how much of it has been shown
+static BOOL tail_skip;                  // started part way through a line, so skip to the next one
+
+// laying out the launcher when it changes size: the client area and controls as first made
+static BOOL lay_ok;
+static RECT lay_client, lay_rc[4];
+static const int lay_ids[4] = { IDC_STATUS, IDC_OUTGROUP, IDC_OUTPUT, IDC_SAVE };
+static int min_w, min_h;
+static HFONT out_font;
 
 static int say (UINT flags, const wchar_t *fmt, ...)
 {
@@ -73,7 +103,7 @@ static int say (UINT flags, const wchar_t *fmt, ...)
     va_start (ap, fmt);
     vswprintf (m, 1024, fmt, ap);
     va_end (ap);
-    return (MessageBoxW (settings_w ? settings_w : NULL, m, APP, flags|MB_SETFOREGROUND));
+    return (MessageBoxW (launcher_w, m, APP, flags|MB_SETFOREGROUND));
 }
 
 /***** settings *****/
@@ -82,19 +112,25 @@ static void loadSettings (void)
 {
     GetPrivateProfileStringW (APP, L"Size", DEF_SIZE, cfg_size, 32, ini);
     GetPrivateProfileStringW (APP, L"Backend", DEF_BACKEND, cfg_backend, 128, ini);
+    GetPrivateProfileStringW (APP, L"Custom", L"", cfg_custom, 128, ini);
     cfg_keep = GetPrivateProfileIntW (APP, L"KeepRunning", 0, ini) != 0;
+    cfg_awake = GetPrivateProfileIntW (APP, L"KeepScreenOn", 0, ini) != 0;
     int i;
     for (i = 0; i < N_SIZES && wcscmp (cfg_size, sizes[i].size); i++)
         continue;
     if (i == N_SIZES)
         wcscpy (cfg_size, DEF_SIZE);
+    if (!cfg_custom[0] && wcscmp (cfg_backend, backends[0]) && wcscmp (cfg_backend, backends[1]))
+        wcscpy (cfg_custom, cfg_backend);           // one typed in Settings, before there was a launcher
 }
 
 static void saveSettings (void)
 {
     WritePrivateProfileStringW (APP, L"Size", cfg_size, ini);
     WritePrivateProfileStringW (APP, L"Backend", cfg_backend, ini);
+    WritePrivateProfileStringW (APP, L"Custom", cfg_custom, ini);
     WritePrivateProfileStringW (APP, L"KeepRunning", cfg_keep ? L"1" : L"0", ini);
+    WritePrivateProfileStringW (APP, L"KeepScreenOn", cfg_awake ? L"1" : L"0", ini);
 }
 
 static BOOL getAutostart (void)
@@ -251,8 +287,207 @@ static void unixPath (const wchar_t *win, wchar_t *out, int max)
             *out = L'/';
 }
 
+/***** launcher output *****/
+
+/* add text, with \r\n line ends, to the end of the launcher's output, dropping the oldest if there is too much
+ */
+static void appendOutput (const wchar_t *s)
+{
+    if (!launcher_w)
+        return;
+    HWND e = GetDlgItem (launcher_w, IDC_OUTPUT);
+    int len = GetWindowTextLengthW (e);
+    if (len > OUT_MAX) {
+        LRESULT line = SendMessageW (e, EM_LINEFROMCHAR, len/2, 0);
+        LRESULT cut = SendMessageW (e, EM_LINEINDEX, line+1, 0);
+        if (cut > 0) {
+            SendMessageW (e, EM_SETSEL, 0, cut);
+            SendMessageW (e, EM_REPLACESEL, FALSE, (LPARAM) L"");
+            len = GetWindowTextLengthW (e);
+        }
+    }
+    SendMessageW (e, EM_SETSEL, len, len);
+    SendMessageW (e, EM_REPLACESEL, FALSE, (LPARAM) s);
+}
+
+/* add len bytes of UTF-8 with \n line ends
+ */
+static void addOutputA (const char *s, int len)
+{
+    int wn = MultiByteToWideChar (CP_UTF8, 0, s, len, NULL, 0);
+    if (wn <= 0)
+        return;
+    wchar_t *w = (wchar_t *) malloc ((wn+1)*sizeof(wchar_t));
+    wchar_t *o = (wchar_t *) malloc ((2*wn+1)*sizeof(wchar_t));
+    if (w && o) {
+        MultiByteToWideChar (CP_UTF8, 0, s, len, w, wn);
+        int k = 0;
+        for (int i = 0; i < wn; i++) {
+            if (w[i] == L'\r' || w[i] == L'\0')
+                continue;
+            if (w[i] == L'\n')
+                o[k++] = L'\r';
+            o[k++] = w[i];
+        }
+        o[k] = L'\0';
+        appendOutput (o);
+    }
+    free (w);
+    free (o);
+}
+
+/* a line from the launcher itself
+ */
+static void note (const wchar_t *fmt, ...)
+{
+    if (!launcher_w)
+        return;
+    wchar_t m[1100] = L"-- ";
+    va_list ap;
+    va_start (ap, fmt);
+    vswprintf (m+3, 1024, fmt, ap);
+    va_end (ap);
+    wcscat (m, L"\r\n");
+    appendOutput (m);
+}
+
+/* show what is in a small file, eg, what the engine printed before its own log started
+ */
+static void showFile (const wchar_t *path)
+{
+    HANDLE h = CreateFileW (path, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    static char buf[16384];
+    DWORD got = 0;
+    if (ReadFile (h, buf, sizeof(buf), &got, NULL) && got > 0)
+        addOutputA (buf, (int)got);
+    CloseHandle (h);
+}
+
+/* open HamClock's log for reading without getting in its way. return NULL if it is not there
+ */
+static HANDLE openLog (BY_HANDLE_FILE_INFORMATION *bi, LONGLONG *size)
+{
+    wchar_t path[MAX_PATH];
+    swprintf (path, MAX_PATH, L"%ls\\data\\diagnostic-log.txt", data_dir);
+    HANDLE h = CreateFileW (path, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return (NULL);
+    if (!GetFileInformationByHandle (h, bi)) {
+        CloseHandle (h);
+        return (NULL);
+    }
+    *size = ((LONGLONG)bi->nFileSizeHigh << 32) | bi->nFileSizeLow;
+    return (h);
+}
+
+/* follow this log from off. a log is known by its file ID, which stays the same when HamClock renames it to
+ * diagnostic-log-0.txt as it starts, unlike its name, size or even creation time
+ */
+static void tailSet (const BY_HANDLE_FILE_INFORMATION *bi, LONGLONG off)
+{
+    tail_known = TRUE;
+    tail_vol = bi->dwVolumeSerialNumber;
+    tail_hi = bi->nFileIndexHigh;
+    tail_lo = bi->nFileIndexLow;
+    tail_off = off;
+}
+
+/* the engine is about to start: the log there now is from last time, so count it as shown and wait for the new one
+ */
+static void tailFresh (void)
+{
+    BY_HANDLE_FILE_INFORMATION bi;
+    LONGLONG size;
+    HANDLE h = openLog (&bi, &size);
+    tail_known = tail_skip = FALSE;
+    tail_off = 0;
+    if (h) {
+        tailSet (&bi, size);
+        CloseHandle (h);
+    }
+    tail_active = TRUE;
+}
+
+/* the launcher opened while the engine runs: show the end of what it has written so far
+ */
+static void tailAttach (void)
+{
+    BY_HANDLE_FILE_INFORMATION bi;
+    LONGLONG size;
+    HANDLE h = openLog (&bi, &size);
+    tail_known = tail_skip = FALSE;
+    tail_off = 0;
+    if (h) {
+        tailSet (&bi, size > TAIL_BACK ? size - TAIL_BACK : 0);
+        tail_skip = tail_off > 0;
+        CloseHandle (h);
+    }
+    tail_active = TRUE;
+}
+
+/* show whatever whole lines have been added to the log since last time
+ */
+static void tailRead (void)
+{
+    if (!launcher_w || !tail_active)
+        return;
+    BY_HANDLE_FILE_INFORMATION bi;
+    LONGLONG size;
+    HANDLE h = openLog (&bi, &size);
+    if (!h)
+        return;
+    if (!tail_known || bi.dwVolumeSerialNumber != tail_vol || bi.nFileIndexHigh != tail_hi
+                                        || bi.nFileIndexLow != tail_lo) {
+        tailSet (&bi, 0);                               // a new log, eg, HamClock restarted itself
+        tail_skip = FALSE;
+    }
+    if (size < tail_off)
+        tail_off = 0;
+
+    static char buf[32768];
+    for (int round = 0; round < 16 && size > tail_off; round++) {
+        LARGE_INTEGER at;
+        at.QuadPart = tail_off;
+        DWORD want = size - tail_off < (LONGLONG)sizeof(buf) ? (DWORD)(size - tail_off) : (DWORD)sizeof(buf);
+        DWORD got = 0;
+        if (!SetFilePointerEx (h, at, NULL, FILE_BEGIN) || !ReadFile (h, buf, want, &got, NULL) || got == 0)
+            break;
+        DWORD n = got;
+        while (n > 0 && buf[n-1] != '\n')
+            n--;
+        if (n == 0) {
+            if (got < sizeof(buf))
+                break;                                  // the rest of this line is still to come
+            n = got;                                    // a very long line: show it in pieces
+        }
+        tail_off += n;
+        char *p = buf;
+        DWORD k = n;
+        if (tail_skip) {
+            char *nl = (char *) memchr (buf, '\n', n);
+            tail_skip = FALSE;
+            if (!nl)
+                continue;
+            p = nl + 1;
+            k = n - (DWORD)(p - buf);
+        }
+        if (k > 0)
+            addOutputA (p, (int)k);
+    }
+    CloseHandle (h);
+}
+
+/***** engine, continued *****/
+
 static BOOL startEngine (void)
 {
+    // the launcher follows the new log from the start, not the one from last time
+    tailFresh();
+
     // use the usual ports unless something else on this PC already does.
     // allow a moment in case it is just us still letting go of them after a restart
     int base;
@@ -531,7 +766,7 @@ static void trayMenu (void)
 {
     HMENU m = CreatePopupMenu();
     AppendMenuW (m, MF_STRING, IDM_OPEN, L"&Open HamClock");
-    AppendMenuW (m, MF_STRING, IDM_SETTINGS, L"&Settings...");
+    AppendMenuW (m, MF_STRING, IDM_LAUNCHER, L"&Launcher...");
     AppendMenuW (m, MF_SEPARATOR, 0, NULL);
     AppendMenuW (m, MF_STRING, IDM_QUIT, L"&Quit HamClock");
     SetMenuDefaultItem (m, IDM_OPEN, FALSE);
@@ -559,113 +794,480 @@ static void showStarting (BOOL on)
     }
 }
 
+/* keep the screen and the PC awake, or let them sleep again
+ */
+static void setAwake (BOOL on)
+{
+    if (on == awake_on)
+        return;
+    SetThreadExecutionState (on ? ES_CONTINUOUS|ES_DISPLAY_REQUIRED|ES_SYSTEM_REQUIRED : ES_CONTINUOUS);
+    awake_on = on;
+}
+
 static void quit (void)
 {
     tray (NIM_DELETE, NULL);
     showStarting (FALSE);
     closeView();
     stopEngine (TRUE);
+    setAwake (FALSE);
+    if (launcher_w)
+        DestroyWindow (launcher_w);
     DestroyWindow (main_w);
 }
 
-/***** settings window *****/
+/***** launcher window *****/
 
-static INT_PTR CALLBACK settingsProc (HWND w, UINT msg, WPARAM wp, LPARAM lp)
+static void showStatus (void)
 {
-    (void)lp;
+    if (!launcher_w)
+        return;
+    wchar_t t[600];
+    if (!job)
+        swprintf (t, 600, L"Status: %ls", stop_msg[0] ? stop_msg : L"Stopped");
+    else if (!engine_ready)
+        swprintf (t, 600, L"Status: Starting HamClock %ls, data from %ls...", cfg_size, cfg_backend);
+    else {
+        wchar_t ip[40];
+        lanAddress (ip, 40);
+        int n = swprintf (t, 600, L"Status: Running %ls, data from %ls\nIts window: http://127.0.0.1:%d/live.html"
+                                  L"     RESTful API: http://127.0.0.1:%d/", cfg_size, cfg_backend, live_port, rest_port);
+        if (ip[0] && n > 0)
+            swprintf (t+n, 600-n, L"\nOther devices on your network: http://%ls:%d/live.html", ip, live_port);
+    }
+    SetDlgItemTextW (launcher_w, IDC_STATUS, t);
+}
+
+/* size and server can only change while stopped. also shows the status
+ */
+static void updateControls (void)
+{
+    if (!launcher_w)
+        return;
+    BOOL idle = job == NULL;
+    for (int i = 0; i < N_SIZES; i++)
+        EnableWindow (GetDlgItem (launcher_w, IDC_SIZE0+i), idle);
+    EnableWindow (GetDlgItem (launcher_w, IDC_BACKEND), idle);
+    EnableWindow (GetDlgItem (launcher_w, IDC_CUSTOM),
+                                        idle && SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_GETCURSEL, 0, 0) == BE_OTHER);
+    EnableWindow (GetDlgItem (launcher_w, IDC_START), idle);
+    EnableWindow (GetDlgItem (launcher_w, IDC_STOP), !idle);
+    EnableWindow (GetDlgItem (launcher_w, IDC_SHOW), engine_ready);
+    EnableWindow (GetDlgItem (launcher_w, IDC_BROWSER), engine_ready);
+    showStatus();
+
+    // don't leave the keyboard on a button that just went grey
+    HWND f = GetFocus();
+    if (f && GetParent (f) == launcher_w && !IsWindowEnabled (f))
+        SendMessageW (launcher_w, WM_NEXTDLGCTL, (WPARAM) GetDlgItem (launcher_w, idle ? IDC_START : IDC_STOP), TRUE);
+}
+
+static void fillLauncher (void)
+{
+    for (int i = 0; i < N_SIZES; i++)
+        CheckDlgButton (launcher_w, IDC_SIZE0+i, wcscmp (cfg_size, sizes[i].size) ? BST_UNCHECKED : BST_CHECKED);
+    wchar_t name[160];
+    SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_RESETCONTENT, 0, 0);
+    swprintf (name, 160, L"Open HamClock Backend (%ls)", backends[0]);
+    SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_ADDSTRING, 0, (LPARAM) name);
+    swprintf (name, 160, L"hamclock.com (%ls)", backends[1]);
+    SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_ADDSTRING, 0, (LPARAM) name);
+    SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_ADDSTRING, 0, (LPARAM) L"Another server:");
+    int be = !wcscmp (cfg_backend, backends[0]) ? 0 : !wcscmp (cfg_backend, backends[1]) ? 1 : BE_OTHER;
+    SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_SETCURSEL, be, 0);
+    SetDlgItemTextW (launcher_w, IDC_CUSTOM, cfg_custom);
+    if (packaged) {                                     // a package can't use the Run key: AppxManifest.xml's StartupTask
+        SetDlgItemTextW (launcher_w, IDC_AUTOSTART, L"Start at sign-in: in Windows Settings > Apps > Startup");
+        EnableWindow (GetDlgItem (launcher_w, IDC_AUTOSTART), FALSE);
+    } else
+        CheckDlgButton (launcher_w, IDC_AUTOSTART, getAutostart() ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton (launcher_w, IDC_KEEP, cfg_keep ? BST_CHECKED : BST_UNCHECKED);
+}
+
+/* take the size and server from the launcher and save them. if validate, say so and return FALSE if the server
+ * typed in can't be used, else just keep the one from before
+ */
+static BOOL readLauncher (BOOL validate)
+{
+    if (!launcher_w)
+        return (FALSE);
+    for (int i = 0; i < N_SIZES; i++)
+        if (IsDlgButtonChecked (launcher_w, IDC_SIZE0+i) == BST_CHECKED)
+            wcscpy (cfg_size, sizes[i].size);
+    wchar_t be[128];
+    GetDlgItemTextW (launcher_w, IDC_CUSTOM, be, 128);
+    StrTrimW (be, L" \t");
+    wcscpy (cfg_custom, be);
+    LRESULT pick = SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_GETCURSEL, 0, 0);
+    if (pick == 0 || pick == 1)
+        wcscpy (cfg_backend, backends[pick]);
+    else if (fixBackend (be, 128)) {
+        wcscpy (cfg_backend, be);
+        wcscpy (cfg_custom, be);
+        SetDlgItemTextW (launcher_w, IDC_CUSTOM, be);
+    } else if (validate) {
+        say (MB_ICONWARNING, L"Please enter the server as name:port, for example %ls", DEF_BACKEND);
+        SendMessageW (launcher_w, WM_NEXTDLGCTL, (WPARAM) GetDlgItem (launcher_w, IDC_CUSTOM), TRUE);
+        return (FALSE);
+    }
+    saveSettings();
+    return (TRUE);
+}
+
+static void launcherStart (void)
+{
+    if (job || !readLauncher (TRUE))
+        return;
+    stop_msg[0] = L'\0';
+    note (L"Starting HamClock %ls with data from %ls", cfg_size, cfg_backend);
+    if (startEngine())
+        note (L"Using ports %d (RESTful API), %d (its window) and %d (read-only)", rest_port, live_port, ro_port);
+    else
+        wcscpy (stop_msg, L"HamClock could not be started");
+    updateControls();
+}
+
+static void launcherStop (void)
+{
+    if (!job)
+        return;
+    note (L"Stopping HamClock");
+    closeView();
+    stopEngine (TRUE);
+    tailRead();                                         // what it said as it stopped
+    wcscpy (stop_msg, L"Stopped");
+    note (L"Stopped");
+    updateControls();
+}
+
+/* one of HamClock's own pages, in the usual browser
+ */
+static void openPage (const wchar_t *page, int port)
+{
+    if (!engine_ready)
+        return;
+    wchar_t url[200];
+    swprintf (url, 200, L"http://127.0.0.1:%d/%ls", port, page);
+    ShellExecuteW (NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+    note (L"Opened %ls in your browser", url);
+}
+
+static void copyText (const wchar_t *s)
+{
+    if (!OpenClipboard (launcher_w))
+        return;
+    EmptyClipboard();
+    size_t n = (wcslen (s) + 1) * sizeof(wchar_t);
+    HGLOBAL g = GlobalAlloc (GMEM_MOVEABLE, n);
+    void *p = g ? GlobalLock (g) : NULL;
+    if (p) {
+        memcpy (p, s, n);
+        GlobalUnlock (g);
+        if (!SetClipboardData (CF_UNICODETEXT, g))
+            GlobalFree (g);
+    } else if (g)
+        GlobalFree (g);
+    CloseClipboard();
+    note (L"Copied %ls", s);
+}
+
+static void saveOutput (void)
+{
+    SYSTEMTIME st;
+    GetLocalTime (&st);
+    wchar_t fn[MAX_PATH];
+    swprintf (fn, MAX_PATH, L"hamclock-output-%04d%02d%02d-%02d%02d.txt", st.wYear, st.wMonth, st.wDay,
+                                        st.wHour, st.wMinute);
+    OPENFILENAMEW o;
+    ZeroMemory (&o, sizeof(o));
+    o.lStructSize = sizeof(o);
+    o.hwndOwner = launcher_w;
+    o.lpstrFilter = L"Text files (*.txt)\0*.txt\0All files\0*.*\0";
+    o.lpstrFile = fn;
+    o.nMaxFile = MAX_PATH;
+    o.lpstrDefExt = L"txt";
+    o.lpstrTitle = L"Save HamClock Output";
+    o.Flags = OFN_EXPLORER|OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_HIDEREADONLY|OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW (&o))
+        return;
+
+    HWND e = GetDlgItem (launcher_w, IDC_OUTPUT);
+    int n = GetWindowTextLengthW (e);
+    wchar_t *w = (wchar_t *) malloc ((n+1)*sizeof(wchar_t));
+    char *u = NULL;
+    int m = 0;
+    if (w) {
+        GetWindowTextW (e, w, n+1);
+        m = WideCharToMultiByte (CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
+        u = (char *) malloc (m > 0 ? m : 1);
+        if (u && m > 0)
+            WideCharToMultiByte (CP_UTF8, 0, w, n, u, m, NULL, NULL);
+    }
+    BOOL ok = FALSE;
+    HANDLE h = u ? CreateFileW (fn, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                 : INVALID_HANDLE_VALUE;
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD put = 0;
+        ok = m <= 0 || (WriteFile (h, u, (DWORD)m, &put, NULL) && put == (DWORD)m);
+        CloseHandle (h);
+    }
+    free (w);
+    free (u);
+    if (ok)
+        note (L"Saved the output in %ls", fn);
+    else
+        say (MB_ICONERROR, L"Could not save the output in\n%ls", fn);
+}
+
+static void about (void)
+{
+    wchar_t ver[40] = L"";
+    LoadStringW (inst, IDS_VERSION, ver, 40);
+    say (MB_ICONINFORMATION, L"HamClock %ls for Windows\n\n"
+         L"HamClock was created by Elwood Downey, WB0OEW, who became a Silent Key in January 2026. "
+         L"It lives on as Open HamClock, with the Open HamClock Backend.\n\n%ls", ver, REPO);
+}
+
+/* the output, and the status above it, take up whatever room the window is given
+ */
+static void layout (HWND w)
+{
+    if (!lay_ok || IsIconic (w))
+        return;
+    RECT c;
+    GetClientRect (w, &c);
+    int dx = c.right - lay_client.right, dy = c.bottom - lay_client.bottom;
+    if (dx < 0) dx = 0;
+    if (dy < 0) dy = 0;
+    for (int i = 0; i < 4; i++) {
+        RECT r = lay_rc[i];
+        int x = r.left, y = r.top, wd = r.right - r.left, ht = r.bottom - r.top;
+        if (lay_ids[i] == IDC_SAVE) {
+            x += dx;
+            y += dy;
+        } else {
+            wd += dx;
+            if (lay_ids[i] != IDC_STATUS)
+                ht += dy;
+        }
+        SetWindowPos (GetDlgItem (w, lay_ids[i]), NULL, x, y, wd, ht, SWP_NOZORDER|SWP_NOACTIVATE);
+    }
+    InvalidateRect (w, NULL, TRUE);
+}
+
+/* closing the launcher quits unless HamClock is running and the user would rather keep it
+ */
+static void closeLauncher (void)
+{
+    readLauncher (FALSE);
+    if (!job) {
+        quit();
+        return;
+    }
+    int a = MessageBoxW (launcher_w, L"HamClock is still running. Stop it and quit?\n\n"
+                         L"Yes: stop HamClock and quit.\n"
+                         L"No: keep HamClock running. Its icon next to the clock brings this window back.",
+                         APP, MB_YESNOCANCEL|MB_ICONQUESTION);
+    if (a == IDYES)
+        quit();
+    else if (a == IDNO && launcher_w) {
+        DestroyWindow (launcher_w);
+        if (!view)
+            tray (NIM_MODIFY, L"HamClock is still running. Double-click this icon to open it again.");
+    }
+}
+
+static void launcherCommand (int id, int code)
+{
+    wchar_t s[200], ip[40];
+    switch (id) {
+    case IDC_BACKEND:
+        if (code == CBN_SELCHANGE) {
+            updateControls();
+            if (SendDlgItemMessageW (launcher_w, IDC_BACKEND, CB_GETCURSEL, 0, 0) == BE_OTHER)
+                SendMessageW (launcher_w, WM_NEXTDLGCTL, (WPARAM) GetDlgItem (launcher_w, IDC_CUSTOM), TRUE);
+        }
+        break;
+    case IDC_AUTOSTART:
+        if (!packaged)
+            setAutostart (IsDlgButtonChecked (launcher_w, IDC_AUTOSTART) == BST_CHECKED);
+        break;
+    case IDC_KEEP:
+        cfg_keep = IsDlgButtonChecked (launcher_w, IDC_KEEP) == BST_CHECKED;
+        saveSettings();
+        break;
+    case IDC_START:
+        launcherStart();
+        break;
+    case IDC_STOP:
+        launcherStop();
+        break;
+    case IDC_SHOW:
+        want_view = TRUE;                               // check() will do it
+        break;
+    case IDC_BROWSER:
+        openPage (L"live.html", live_port);
+        break;
+    case IDC_CLEAR:
+        SetDlgItemTextW (launcher_w, IDC_OUTPUT, L"");
+        break;
+    case IDC_SAVE:
+        saveOutput();
+        break;
+    case IDM_ADIF:
+        openPage (L"adif.html", rest_port);
+        break;
+    case IDM_PARKS:
+        openPage (L"parks.html", rest_port);
+        break;
+    case IDM_ANTENNAS:
+        openPage (L"antennas.html", rest_port);
+        break;
+    case IDM_COPYREST:
+        swprintf (s, 200, L"http://127.0.0.1:%d/", rest_port);
+        copyText (s);
+        break;
+    case IDM_COPYLAN:
+        lanAddress (ip, 40);
+        if (ip[0]) {
+            swprintf (s, 200, L"http://%ls:%d/live.html", ip, live_port);
+            copyText (s);
+        } else
+            say (MB_ICONINFORMATION, L"This PC doesn't seem to be on a network that other devices can reach.");
+        break;
+    case IDM_AWAKE:
+        cfg_awake = !cfg_awake;                         // check() does it
+        saveSettings();
+        note (L"%ls", cfg_awake ? L"Keeping the screen on while HamClock runs" : L"Letting the screen sleep");
+        break;
+    case IDM_FOLDER:
+        ShellExecuteW (NULL, L"open", data_dir, NULL, NULL, SW_SHOWNORMAL);
+        break;
+    case IDM_QUIT:
+        quit();
+        break;
+    case IDM_GUIDE:
+        ShellExecuteW (NULL, L"open", GUIDE_URL, NULL, NULL, SW_SHOWNORMAL);
+        break;
+    case IDM_README:
+        ShellExecuteW (NULL, L"open", README_URL, NULL, NULL, SW_SHOWNORMAL);
+        break;
+    case IDM_ABOUT:
+        about();
+        break;
+    }
+}
+
+static INT_PTR CALLBACK launcherProc (HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
     switch (msg) {
 
     case WM_INITDIALOG:
-        settings_w = w;
+        launcher_w = w;
         SendMessageW (w, WM_SETICON, ICON_BIG, (LPARAM) LoadIconW (inst, MAKEINTRESOURCEW(IDI_APP)));
-        for (int i = 0; i < N_SIZES; i++) {
-            SendDlgItemMessageW (w, IDC_SCRSIZE, CB_ADDSTRING, 0, (LPARAM) sizes[i].label);
-            if (!wcscmp (cfg_size, sizes[i].size))
-                SendDlgItemMessageW (w, IDC_SCRSIZE, CB_SETCURSEL, i, 0);
-        }
-        for (int i = 0; i < (int)(sizeof(backends)/sizeof(backends[0])); i++)
-            SendDlgItemMessageW (w, IDC_BACKEND, CB_ADDSTRING, 0, (LPARAM) backends[i]);
-        SetDlgItemTextW (w, IDC_BACKEND, cfg_backend);
-        if (packaged) {                                 // a package can't use the Run key: AppxManifest.xml's StartupTask
-            SetDlgItemTextW (w, IDC_AUTOSTART, L"Start at sign-in: in Windows Settings > Apps > Startup");
-            EnableWindow (GetDlgItem (w, IDC_AUTOSTART), FALSE);
-        } else
-            CheckDlgButton (w, IDC_AUTOSTART, getAutostart());
-        CheckDlgButton (w, IDC_KEEP, cfg_keep);
-        {
-            wchar_t ip[40], t[400];
-            lanAddress (ip, 40);
-            if (ip[0] && job) {
-                swprintf (t, 400, L"While HamClock is running, a phone, tablet or other computer on your network can show it at\n"
-                                  L"http://%ls:%d/live.html", ip, live_port);
-                SetDlgItemTextW (w, IDC_LAN, t);
+        SendMessageW (w, WM_SETICON, ICON_SMALL, (LPARAM) LoadImageW (inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+
+        // the output in a fixed width font the same size as the rest, and as long as it likes
+        if (!out_font) {
+            LOGFONTW lf;
+            HFONT df = (HFONT) SendMessageW (w, WM_GETFONT, 0, 0);
+            if (df && GetObjectW (df, sizeof(lf), &lf)) {
+                wcscpy (lf.lfFaceName, L"Consolas");
+                lf.lfPitchAndFamily = FIXED_PITCH|FF_MODERN;
+                out_font = CreateFontIndirectW (&lf);
             }
         }
-        SetForegroundWindow (w);
-        if (!job)
-            SetTimer (w, 1, 300, NULL);                 // check() is not running yet so listen here
+        if (out_font)
+            SendDlgItemMessageW (w, IDC_OUTPUT, WM_SETFONT, (WPARAM) out_font, FALSE);
+        SendDlgItemMessageW (w, IDC_OUTPUT, EM_SETLIMITTEXT, 0, 0);
+        SendDlgItemMessageW (w, IDC_CUSTOM, EM_SETCUEBANNER, TRUE, (LPARAM) L"for example myserver.example.com:80");
+        SendDlgItemMessageW (w, IDC_CUSTOM, EM_SETLIMITTEXT, 120, 0);
+
+        // where things are, for layout()
+        GetClientRect (w, &lay_client);
+        for (int i = 0; i < 4; i++) {
+            GetWindowRect (GetDlgItem (w, lay_ids[i]), &lay_rc[i]);
+            MapWindowPoints (NULL, w, (POINT *) &lay_rc[i], 2);
+        }
+        {
+            RECT wr;
+            GetWindowRect (w, &wr);
+            min_w = wr.right - wr.left;
+            min_h = wr.bottom - wr.top;
+        }
+        lay_ok = TRUE;
+
+        fillLauncher();
+        if (job) {
+            tailAttach();
+            note (L"HamClock is running. The end of its log so far:");
+            tailRead();
+        } else
+            note (L"Choose a screen size and where to get data from, then Start HamClock.");
+        updateControls();
         return (TRUE);
 
-    case WM_TIMER:
-        if (WaitForSingleObject (asks[ASK_QUIT], 0) == WAIT_OBJECT_0)
-            EndDialog (w, 0);
-        else if (WaitForMultipleObjects (2, asks, FALSE, 0) != WAIT_TIMEOUT)
-            SetForegroundWindow (w);
+    case WM_CTLCOLORSTATIC:
+        // the output is read-only, which Windows shows grey: make it white like an ordinary text box
+        if ((HWND) lp == GetDlgItem (w, IDC_OUTPUT)) {
+            HDC dc = (HDC) wp;
+            SetTextColor (dc, GetSysColor (COLOR_WINDOWTEXT));
+            SetBkColor (dc, GetSysColor (COLOR_WINDOW));
+            return ((INT_PTR) GetSysColorBrush (COLOR_WINDOW));
+        }
+        return (FALSE);
+
+    case WM_GETMINMAXINFO:
+        if (min_w) {
+            MINMAXINFO *mm = (MINMAXINFO *) lp;
+            mm->ptMinTrackSize.x = min_w;
+            mm->ptMinTrackSize.y = min_h;
+        }
         return (TRUE);
+
+    case WM_SIZE:
+        layout (w);
+        return (TRUE);
+
+    case WM_INITMENUPOPUP: {
+        HMENU m = (HMENU) wp;
+        UINT on = MF_BYCOMMAND | (engine_ready ? MF_ENABLED : MF_GRAYED);
+        static const UINT running_only[] = { IDM_ADIF, IDM_PARKS, IDM_ANTENNAS, IDM_COPYREST, IDM_COPYLAN };
+        for (int i = 0; i < (int)(sizeof(running_only)/sizeof(running_only[0])); i++)
+            EnableMenuItem (m, running_only[i], on);
+        CheckMenuItem (m, IDM_AWAKE, MF_BYCOMMAND | (cfg_awake ? MF_CHECKED : MF_UNCHECKED));
+        return (TRUE);
+    }
 
     case WM_COMMAND:
-        if (LOWORD(wp) == IDOK) {
-            wchar_t be[128];
-            GetDlgItemTextW (w, IDC_BACKEND, be, 128);
-            if (!fixBackend (be, 128)) {
-                say (MB_ICONWARNING, L"Please enter the server as name:port, for example %ls", DEF_BACKEND);
-                SetFocus (GetDlgItem (w, IDC_BACKEND));
-                return (TRUE);
-            }
-            int i = (int) SendDlgItemMessageW (w, IDC_SCRSIZE, CB_GETCURSEL, 0, 0);
-            const wchar_t *sz = i >= 0 && i < N_SIZES ? sizes[i].size : DEF_SIZE;
-            BOOL restart = wcscmp (sz, cfg_size) || wcscmp (be, cfg_backend);
-            wcscpy (cfg_size, sz);
-            wcscpy (cfg_backend, be);
-            cfg_keep = IsDlgButtonChecked (w, IDC_KEEP) == BST_CHECKED;
-            saveSettings();
-            if (!packaged)
-                setAutostart (IsDlgButtonChecked (w, IDC_AUTOSTART) == BST_CHECKED);
-            EndDialog (w, restart ? 2 : 1);
-            return (TRUE);
-        }
-        if (LOWORD(wp) == IDCANCEL) {
-            EndDialog (w, 0);
-            return (TRUE);
-        }
-        break;
+        launcherCommand (LOWORD(wp), HIWORD(wp));       // ignores IDOK and IDCANCEL, ie, Enter and Esc
+        return (TRUE);
+
+    case WM_CLOSE:
+        closeLauncher();
+        return (TRUE);
 
     case WM_DESTROY:
-        settings_w = NULL;
-        break;
+        launcher_w = NULL;
+        lay_ok = FALSE;
+        tail_active = FALSE;
+        return (FALSE);
     }
     return (FALSE);
 }
 
-static void settings (void)
+static void openLauncher (void)
 {
-    if (settings_w) {
-        SetForegroundWindow (settings_w);
+    if (!launcher_w)
+        CreateDialogParamW (inst, MAKEINTRESOURCEW(IDD_LAUNCHER), NULL, launcherProc, 0);   // sets launcher_w
+    if (!launcher_w)
         return;
-    }
-    view_closed = FALSE;
-    INT_PTR what = DialogBoxParamW (inst, MAKEINTRESOURCEW(IDD_SETTINGS), NULL, settingsProc, 0);
-    if (!IsWindow (main_w))
-        return;                                         // quit while we were open
-    if (what == 2) {
-        // new size or server so start over
-        showStarting (TRUE);
-        closeView();
-        stopEngine (TRUE);
-        if (!startEngine())
-            quit();
-    } else if (view_closed && !cfg_keep)
-        quit();
+    if (IsIconic (launcher_w))
+        ShowWindow (launcher_w, SW_RESTORE);
+    else
+        ShowWindow (launcher_w, SW_SHOW);
+    SetForegroundWindow (launcher_w);
 }
 
 /***** main window, never seen *****/
@@ -678,21 +1280,39 @@ static void check (void)
 
     // asked to do something by another copy of us, eg, started again or being updated?
     if (WaitForSingleObject (asks[ASK_QUIT], 0) == WAIT_OBJECT_0) {
-        if (settings_w)
-            EndDialog (settings_w, 0);
         quit();
         return;
     }
-    if (WaitForSingleObject (asks[ASK_SETTINGS], 0) == WAIT_OBJECT_0)
-        PostMessageW (main_w, WM_COMMAND2, IDM_SETTINGS, 0);
+    if (WaitForSingleObject (asks[ASK_LAUNCHER], 0) == WAIT_OBJECT_0)
+        PostMessageW (main_w, WM_COMMAND2, IDM_LAUNCHER, 0);
     if (WaitForSingleObject (asks[ASK_OPEN], 0) == WAIT_OBJECT_0)
-        want_view = TRUE;
+        PostMessageW (main_w, WM_COMMAND2, IDM_OPEN, 0);
+
+    // what HamClock has written since last time, if the launcher is open
+    tailRead();
 
     // engine gone? HamClock has an Exit of its own so that is fine once it was up
     if (job && !engineAlive()) {
         BOOL was_ready = engine_ready;
         stopEngine (FALSE);
         showStarting (FALSE);
+        if (launcher_w) {
+            // the launcher stays, so it can be started again
+            tailRead();
+            closeView();                                // it can only say that HamClock has gone
+            if (was_ready)
+                wcscpy (stop_msg, L"HamClock stopped");
+            else {
+                wchar_t path[MAX_PATH];
+                swprintf (path, MAX_PATH, L"%ls\\start-log.txt", data_dir);
+                wcscpy (stop_msg, L"HamClock stopped before it finished starting; see its output below");
+                note (L"What HamClock printed as it started, from %ls:", path);
+                showFile (path);
+            }
+            note (L"%ls", stop_msg);
+            updateControls();
+            return;
+        }
         if (!was_ready)
             say (MB_ICONERROR, L"HamClock stopped before it finished starting.\n\nDetails are in\n%ls\\start-log.txt\nand\n"
                                L"%ls\\data\\diagnostic-log.txt", data_dir, data_dir);
@@ -708,14 +1328,21 @@ static void check (void)
         } else if (now - engine_t0 > START_TO) {
             showStarting (FALSE);
             stopEngine (FALSE);
+            if (launcher_w) {
+                tailRead();
+                wcscpy (stop_msg, L"HamClock took too long to start; see its output below");
+                note (L"%ls", stop_msg);
+                updateControls();
+                return;
+            }
             say (MB_ICONERROR, L"HamClock is taking too long to start.\n\nDetails are in\n%ls\\data\\diagnostic-log.txt", data_dir);
             quit();
             return;
         }
     }
 
-    // show it, but do not cover Settings
-    if (want_view && engine_ready && !settings_w) {
+    // show it
+    if (want_view && engine_ready) {
         want_view = FALSE;
         openView();
     }
@@ -726,8 +1353,8 @@ static void check (void)
         BOOL closed = now - view_t0 > VIEW_MIN;
         CloseHandle (view);
         view = NULL;
-        if (closed && settings_w)
-            view_closed = TRUE;                         // settings() will see to it
+        if (closed && launcher_w)
+            note (L"HamClock's window was closed. HamClock is still running: Open HamClock shows it again.");
         else if (closed) {
             if (!cfg_keep)
                 quit();
@@ -737,6 +1364,16 @@ static void check (void)
             }
         }
     }
+
+    // keep the launcher, and whether the screen stays on, up to date
+    int state = !job ? 0 : !engine_ready ? 1 : 2;
+    if (state != last_state) {
+        if (state == 2 && last_state == 1)
+            note (L"HamClock is running");
+        last_state = state;
+        updateControls();
+    }
+    setAwake (job != NULL && cfg_awake);
 }
 
 static LRESULT CALLBACK mainProc (HWND w, UINT msg, WPARAM wp, LPARAM lp)
@@ -765,14 +1402,15 @@ static LRESULT CALLBACK mainProc (HWND w, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND2:
         switch (LOWORD(wp)) {
         case IDM_OPEN:
-            want_view = TRUE;                           // check() will do it
+            if (job)
+                want_view = TRUE;                       // check() will do it
+            else
+                openLauncher();                         // nothing to show yet
             break;
-        case IDM_SETTINGS:
-            settings();
+        case IDM_LAUNCHER:
+            openLauncher();
             break;
         case IDM_QUIT:
-            if (settings_w)
-                EndDialog (settings_w, 0);
             quit();
             break;
         }
@@ -797,7 +1435,7 @@ int WINAPI wWinMain (HINSTANCE h, HINSTANCE prev, LPWSTR args, int show)
     (void)prev; (void)show;
     inst = h;
     BOOL want_quit = wcsstr (args, L"--quit") != NULL;
-    BOOL want_settings = wcsstr (args, L"--settings") != NULL;
+    BOOL want_launcher = wcsstr (args, L"--launcher") != NULL || wcsstr (args, L"--settings") != NULL;
 
     // pass request along if already running
     for (int i = 0; i < N_ASK; i++)
@@ -805,7 +1443,7 @@ int WINAPI wWinMain (HINSTANCE h, HINSTANCE prev, LPWSTR args, int show)
     HANDLE mutex = CreateMutexW (NULL, TRUE, MUTEX);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         AllowSetForegroundWindow (ASFW_ANY);
-        SetEvent (asks[want_quit ? ASK_QUIT : want_settings ? ASK_SETTINGS : ASK_OPEN]);
+        SetEvent (asks[want_quit ? ASK_QUIT : want_launcher ? ASK_LAUNCHER : ASK_OPEN]);
         if (want_quit)
             WaitForSingleObject (mutex, 20000);
         return (0);
@@ -843,20 +1481,21 @@ int WINAPI wWinMain (HINSTANCE h, HINSTANCE prev, LPWSTR args, int show)
     taskbar_msg = RegisterWindowMessageW (L"TaskbarCreated");
     main_w = CreateWindowExW (0, WCLASS, APP, WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 
-    // just want to change something before starting? cancel means do not start
-    if (want_settings && DialogBoxParamW (inst, MAKEINTRESOURCEW(IDD_SETTINGS), NULL, settingsProc, 0) <= 0)
-        return (0);
-
     tray (NIM_ADD, NULL);
-    showStarting (TRUE);
     closeView();                                        // in case one was left from before
-    if (startEngine())
-        SetTimer (main_w, 1, 300, NULL);
-    else
-        quit();
+    SetTimer (main_w, 1, 300, NULL);
+    if (want_launcher)
+        openLauncher();                                 // the user starts it from there
+    else {
+        showStarting (TRUE);
+        if (!startEngine())
+            quit();
+    }
 
     MSG m;
     while (GetMessageW (&m, NULL, 0, 0) > 0) {
+        if (launcher_w && IsDialogMessageW (launcher_w, &m))
+            continue;                                   // Tab, Alt+letter and so on in the launcher
         TranslateMessage (&m);
         DispatchMessageW (&m);
     }

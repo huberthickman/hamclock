@@ -47,4 +47,4 @@ foreach ($f in 'AppxBlockMap.xml', '[Content_Types].xml', 'AppxSignature.p7x') {
     Remove-Item -LiteralPath "$dir\$f" -Force -ErrorAction Ignore
 }
 Add-AppxPackage -Register "$dir\AppxManifest.xml"
-Write-Host "Installed $(Split-Path -Leaf $Msix): HamClock and HamClock Settings are in the Start menu"
+Write-Host "Installed $(Split-Path -Leaf $Msix): HamClock and HamClock Launcher are in the Start menu"

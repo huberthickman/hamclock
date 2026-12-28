@@ -36,7 +36,7 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !define MUI_WELCOMEPAGE_TEXT "This will install HamClock ${VERSION} on this PC.$\r$\n$\r$\nIt is only for your Windows account, so it doesn't need administrator rights. If HamClock is running it will be closed first.$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_TITLE "HamClock is installed"
 !define MUI_FINISHPAGE_TEXT_LARGE
-!define MUI_FINISHPAGE_TEXT "Start HamClock from your desktop or the Start menu. The first time, enter your call sign and location, then click Done.$\r$\n$\r$\nTo change the screen size, use HamClock Settings in the Start menu."
+!define MUI_FINISHPAGE_TEXT "Start HamClock from your desktop or the Start menu. The first time, enter your call sign and location, then click Done.$\r$\n$\r$\nTo choose the screen size or the data server, or to see what HamClock is doing, use HamClock Launcher in the Start menu."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\HamClock.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Start HamClock now"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\README.txt"
@@ -97,7 +97,8 @@ Section "HamClock"
     CreateShortcut "$DESKTOP\HamClock.lnk" "$INSTDIR\HamClock.exe"
     CreateDirectory "$SMPROGRAMS\HamClock"
     CreateShortcut "$SMPROGRAMS\HamClock\HamClock.lnk" "$INSTDIR\HamClock.exe"
-    CreateShortcut "$SMPROGRAMS\HamClock\HamClock Settings.lnk" "$INSTDIR\HamClock.exe" "--settings"
+    Delete "$SMPROGRAMS\HamClock\HamClock Settings.lnk"                ; from before there was a launcher
+    CreateShortcut "$SMPROGRAMS\HamClock\HamClock Launcher.lnk" "$INSTDIR\HamClock.exe" "--launcher"
 
     WriteUninstaller "$INSTDIR\uninstall.exe"
     WriteRegStr HKCU "${UNKEY}" "DisplayName" "HamClock"
@@ -121,6 +122,7 @@ Section "Uninstall"
     Delete "$DESKTOP\HamClock.lnk"
     System::Call 'shell32::SHChangeNotify(i 4, i 5, w "$DESKTOP\HamClock.lnk", p 0)'     ; have the desktop show it's gone
     Delete "$SMPROGRAMS\HamClock\HamClock.lnk"
+    Delete "$SMPROGRAMS\HamClock\HamClock Launcher.lnk"
     Delete "$SMPROGRAMS\HamClock\HamClock Settings.lnk"
     RMDir "$SMPROGRAMS\HamClock"
     Delete "$INSTDIR\engine\usr\bin\hamclock-web.exe"          ; made by HamClock.exe
